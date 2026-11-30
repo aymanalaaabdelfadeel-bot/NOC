@@ -6,6 +6,7 @@ import html, json, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from sources import SnmpSource, SimSource
 from store import Store
+from i18n import localize
 
 E = html.escape
 
@@ -69,12 +70,12 @@ header b{font-size:17px;color:#fff}main{padding:20px 24px;max-width:1240px;margi
 h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px}.muted{color:#6b7787;font-size:12.5px}
 .kpis{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}.kpi{background:#fff;border:1px solid #dde3ea;border-radius:8px;padding:10px 16px;min-width:150px}
 .kpi b{display:block;font-size:20px}.kpi span{font-size:12px;color:#6b7787}
-table{border-collapse:collapse;width:100%}th,td{padding:6px 8px;border-bottom:1px solid #e8edf2;text-align:left;vertical-align:middle;font-size:13px}
+table{border-collapse:collapse;width:100%}th,td{padding:6px 8px;border-bottom:1px solid #e8edf2;text-align:start;vertical-align:middle;font-size:13px}
 th{background:#f0f3f7;font-size:12px;text-transform:uppercase;letter-spacing:.03em;color:#51606f}
 .pill{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;font-weight:600}
 .up{background:#d9f5e3;color:#13703a}.down{background:#fde0e0;color:#a31d1d}.dis{background:#e9ecef;color:#555}.warn{background:#fff0cc;color:#8a5a00}
 .bar{width:70px;height:8px;background:#e8edf2;border-radius:4px;display:inline-block;overflow:hidden;vertical-align:middle}.bar i{display:block;height:100%}
-.chart{width:100%;height:auto}.grid{stroke:#e3e8ee}.ax{font-size:10.5px;fill:#6b7787}
+.chart{width:100%;height:auto;direction:ltr}.lang{margin-inline-start:auto;font-weight:600}body{font-family:Tahoma,'Segoe UI',-apple-system,Arial,sans-serif}svg text{direction:ltr}td,.kpi b{unicode-bidi:plaintext}.grid{stroke:#e3e8ee}.ax{font-size:10.5px;fill:#6b7787}
 .in.l{fill:none;stroke:#2563eb;stroke-width:1.6}.out.l{fill:none;stroke:#16a34a;stroke-width:1.6}.in.a{fill:#2563eb22}.out.a{fill:#16a34a22}
 .legend span{margin-right:14px;font-size:12px}.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
 input[type=text]{padding:4px 6px;border:1px solid #c7d0da;border-radius:5px;width:150px}button{padding:4px 10px;border:0;background:#2563eb;color:#fff;border-radius:5px;cursor:pointer}
@@ -85,7 +86,7 @@ a{color:#1d4ed8}.empty{padding:30px;color:#888}.tag{font-size:11px;background:#e
 
 def page(title, body, demo):
     b = '<div class=banner>DEMO MODE: all numbers are simulated sample data, nothing is read from your network.</div>' if demo else ''
-    return '<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style><header><b>NOC</b><a href="/">Devices</a><span class=muted style="color:#9bb">read-only prototype</span></header><main>%s%s</main>' % (E(title), CSS, b, body)
+    return '<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style><header><b>NOC</b><a href="/">Devices</a><span class=muted style="color:#9bb">read-only prototype</span><!--LANG--></header><main>%s%s</main>' % (E(title), CSS, b, body)
 
 
 def pill(oper, admin):
@@ -273,11 +274,24 @@ def make_handler(app):
         def log_message(self, *a): pass
 
         def send(self, body, ctype='text/html; charset=utf-8', code=200):
+            if ctype.startswith('text/html'):
+                body = localize(body, self.lang)
+            if ctype.startswith('text/csv'):
+                body = '\ufeff' + body  # BOM so Excel reads Arabic names correctly
             b = body.encode()
-            self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+            self.send_response(code); self.send_header('Content-Type', ctype)
+            if self.set_lang: self.send_header('Set-Cookie', 'lang=%s; Path=/; Max-Age=31536000' % self.lang)
+            self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def pick_lang(self, query=''):
+            q = urllib.parse.parse_qs(query).get('lang', [''])[0]
+            self.set_lang = q in ('ar', 'en')
+            ck = dict(c.strip().split('=', 1) for c in self.headers.get('Cookie', '').split(';') if '=' in c)
+            self.lang = q if self.set_lang else (ck.get('lang') if ck.get('lang') in ('ar', 'en') else 'ar')
 
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
+            self.pick_lang(u.query)
             parts = [urllib.parse.unquote(x) for x in u.path.strip('/').split('/')]
             try:
                 r = None
@@ -294,6 +308,7 @@ def make_handler(app):
                 self.send('error: %s' % E(str(e)), code=500)
 
         def do_POST(self):
+            self.pick_lang()
             if self.path != '/rename': return self.send('not found', code=404)
             n = int(self.headers.get('Content-Length', 0))
             f = urllib.parse.parse_qs(self.rfile.read(n).decode())

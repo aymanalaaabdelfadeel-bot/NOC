@@ -17,6 +17,10 @@ This is the start of a NOC server. Read-only monitoring for Catalyst 3850 switch
 
 ![report](docs/report.png)
 
+## Language
+
+The console is Arabic by default (right-to-left). The link at the top switches to English and back; the choice is remembered in a cookie. Device names, IPs, MACs, models, port names and protocol names are never translated. CSV downloads keep English column names for use in Excel.
+
 ## Run it
 
 Needs Python 3.8+ only. No pip packages.
