@@ -47,9 +47,13 @@ snmp-server community <READONLYSTRING> RO      ! only if you use v2c
 
 Restrict the SNMP source to the NOC server with an ACL. Do not commit `config.json` (it is git-ignored).
 
-Tests: `python3 test_counters.py`
+Tests: `python3 test_counters.py` and `python3 test_snmp_parse.py` (the second runs the real SNMP code against fake net-snmp tools).
+
+Layout and the plan for a future SOC view: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Status and honesty
+
+Collector hardening done: per-device timeouts, one device failing never stops the others (it shows as unreachable with the reason), optional parts (MAC table, ARP, CDP/LLDP, CPU) fail into a warning instead of losing the device, per-VLAN MAC table on Catalyst with fallbacks, Q-BRIDGE on Nexus, tested against canned output.
 
 The SNMP collector has been written against the standard MIBs (IF-MIB, BRIDGE-MIB, CISCO-VTP, CDP, LLDP, IP-MIB) but **has not yet been run against a real 3850**. The first real poll may need small fixes (per-VLAN MAC table, v3 contexts). The sample mode and the graphs, report and storage are tested.
 

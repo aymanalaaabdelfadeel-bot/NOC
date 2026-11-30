@@ -22,6 +22,10 @@ O = dict(
     sfDisk='1.3.6.1.4.1.2604.5.1.2.4.2.0', sfMem='1.3.6.1.4.1.2604.5.1.2.5.2.0')
 
 
+class DeviceError(Exception):
+    pass
+
+
 class SnmpSource:
     """Uses the net-snmp command line tools (snmpget / snmpbulkwalk). Read-only: only GET/WALK are used.
     Supports v2c and v3 (authPriv / authNoPriv)."""
@@ -45,7 +49,14 @@ class SnmpSource:
 
     def _run(self, tool, oid, suffix='', extra=()):
         cmd = [tool, '-On', '-Oq', '-t', '3', '-r', '1', *extra, *self._auth(suffix), self.host, oid]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=self.cfg.get('walk_timeout', 60))
+        except FileNotFoundError:
+            raise DeviceError('net-snmp tools not installed (snmpget/snmpbulkwalk); install the "snmp" package')
+        except subprocess.TimeoutExpired:
+            raise DeviceError('SNMP timeout on %s (%s)' % (self.host, oid))
+        if r.returncode != 0 and not r.stdout.strip():
+            raise DeviceError((r.stderr.strip().splitlines() or ['snmp error'])[-1][:200])
         out = {}
         for line in r.stdout.splitlines():
             if ' ' not in line:
@@ -67,65 +78,126 @@ class SnmpSource:
         h = re.findall(r'[0-9A-Fa-f]{1,2}', v)
         return ':'.join(x.zfill(2) for x in h).lower() if len(h) == 6 else v.lower()
 
-    def poll(self, now):
-        w = self.walk
+    # ---- parts of a poll. The interface part is required; the rest may fail without losing the device.
+    def _system(self):
         descr = self.get(O['sysDescr'])
+        if not descr:
+            raise DeviceError('no SNMP answer from %s (check IP, credentials, SNMP ACL)' % self.host)
         m = re.search(r'Version ([\w\.\(\)]+)', descr)
-        system = dict(name=self.get(O['sysName']), descr=descr, ios=m.group(1) if m else '',
-                      uptime_s=int(re.sub(r'\D.*', '', self.get(O['sysUpTime']) or '0') or 0) // 100
-                      if '(' not in self.get(O['sysUpTime']) else 0)
-        names, alias, spd = w(O['ifName']), w(O['ifAlias']), w(O['ifHighSpeed'])
+        up = self.get(O['sysUpTime'])
+        mu = re.match(r'\(?(\d+)\)?', up or '')
+        return dict(name=self.get(O['sysName']), descr=descr, ios=m.group(1) if m else '',
+                    uptime_s=int(mu.group(1)) // 100 if mu else 0)
+
+    def _interfaces(self):
+        w = self.walk
+        names = w(O['ifName'])
+        if not names:
+            raise DeviceError('device answered but returned no interfaces (IF-MIB view blocked?)')
+        alias, spd = w(O['ifAlias']), w(O['ifHighSpeed'])
         ain, aout, adm, opr = w(O['ifHCIn']), w(O['ifHCOut']), w(O['ifAdmin']), w(O['ifOper'])
         ein, eout = w(O['ifInErr']), w(O['ifOutErr'])
+        keep = FW_PHYS if self.kind == 'firewall' else PHYS
         ifs = {}
         for idx, nm in names.items():
-            if not (FW_PHYS if self.kind == 'firewall' else PHYS).match(nm):
+            if not keep.match(nm):
                 continue
             num = lambda d: int(re.sub(r'\D.*', '', d.get(idx, '0')) or 0)
-            ifs[int(idx)] = dict(name=nm, alias=alias.get(idx, ''), speed_mbps=num(spd),
-                                 admin=num(adm) or 1, oper=num(opr) or 2, in_oct=num(ain), out_oct=num(aout),
+            ifs[int(idx)] = dict(name=nm, alias=alias.get(idx, ''), speed_mbps=num(spd), admin=num(adm) or 1,
+                                 oper=num(opr) or 2, in_oct=num(ain), out_oct=num(aout),
                                  in_err=num(ein), out_err=num(eout))
-        metrics = {}
-        if self.kind == 'firewall':
-            g = lambda k: self.get(O[k])
-            system.update(name=g('sfName') or system['name'], ios='SFOS ' + g('sfFw'), model='Sophos XG 3100')
-            for key, o in (('mem_pct', 'sfMem'), ('disk_pct', 'sfDisk'), ('live_users', 'sfLive')):
-                v = re.sub(r'\D.*', '', g(o) or '')
-                if v: metrics[key] = float(v)
-            return dict(system=system, ifs=ifs, macs=[], arp={}, nbr={}, metrics=metrics)
-        cpu = [int(v) for v in w(O['cpu1min']).values() if v.isdigit()]
-        if cpu: metrics['cpu_pct'] = float(max(cpu))
-        # MAC table. Cisco keeps one FDB per VLAN, so walk each VLAN via community@vlan / context.
-        bport = {k: int(v) for k, v in w(O['bridgePort']).items()}
-        macs = []
-        vlans = [int(k.split('.')[-1]) for k in w(O['vtpVlan']) ] or [1]
-        for vl in vlans:
-            if vl >= 1002 and vl <= 1005:
-                continue
-            for k, v in w(O['dot1dFdbPort'], '@%d' % vl).items():
-                try:
-                    mac = ':'.join('%02x' % int(x) for x in k.split('.'))
-                    bp = int(v)
-                except ValueError:
+        return ifs
+
+    def _macs(self, ifs):
+        """MAC table -> (mac, port name, vlan).
+        Nexus: Q-BRIDGE (one table, index vlan.mac). Catalyst: per-VLAN BRIDGE-MIB (community@vlan or v3 context),
+        falling back to Q-BRIDGE, then to the plain BRIDGE-MIB table."""
+        bport = {k: int(v) for k, v in self.walk(O['bridgePort']).items() if v.isdigit()}
+        def port_of(bp):
+            ix = bport.get(str(bp), 0)
+            return ifs[ix]['name'] if ix in ifs else None
+        def q():
+            out = []
+            for k, v in self.walk(O['qFdbPort']).items():
+                p = k.split('.')
+                if len(p) != 7 or not v.isdigit():
                     continue
-                ix = int(bport.get(str(bp), 0) or 0)
+                name = port_of(int(v))
+                if name:
+                    out.append((':'.join('%02x' % int(x) for x in p[1:]), name, int(p[0])))
+            return out
+        def plain(suffix=''):
+            out = []
+            for k, v in self.walk(O['dot1dFdbPort'], suffix).items():
+                p = k.split('.')
+                if len(p) != 6 or not v.isdigit():
+                    continue
+                name = port_of(int(v))
+                if name:
+                    out.append((':'.join('%02x' % int(x) for x in p), name, suffix.lstrip('@') or '0'))
+            return out
+        if self.kind == 'nexus':
+            return q() or plain()
+        res = []
+        try:
+            vlans = sorted({int(k.split('.')[-1]) for k in self.walk(O['vtpVlan'])}) or [1]
+        except DeviceError:
+            vlans = [1]
+        for vl in vlans:
+            if 1002 <= vl <= 1005:
+                continue
+            try:
+                for mac, name, _ in plain('@%d' % vl):
+                    res.append((mac, name, vl))
+            except DeviceError:
+                continue  # one VLAN context failing must not lose the others
+        return res or q() or plain()
+
+    def _arp(self):
+        return {self._mac(v): '.'.join(k.split('.')[-4:]) for k, v in self.walk(O['arpMac']).items()}
+
+    def _neighbors(self, ifs):
+        w, bport, nbr = self.walk, {k: int(v) for k, v in self.walk(O['bridgePort']).items() if v.isdigit()}, {}
+        try:
+            plat = w(O['cdpPlat'])
+            for k, v in w(O['cdpId']).items():
+                ix = int(k.split('.')[0])
                 if ix in ifs:
-                    macs.append((mac, ifs[ix]['name'], vl))
-        arp = {}
-        for k, v in w(O['arpMac']).items():
-            ip = '.'.join(k.split('.')[-4:])
-            arp[self._mac(v)] = ip
-        nbr = {}
-        for k, v in w(O['cdpId']).items():
-            ix = int(k.split('.')[0])
-            if ix in ifs:
-                nbr[ifs[ix]['name']] = (v, w(O['cdpPlat']).get(k, ''), 'CDP')
+                    nbr[ifs[ix]['name']] = (v, plat.get(k, ''), 'CDP')
+        except DeviceError:
+            pass
         for k, v in w(O['lldpName']).items():
             lp = int(k.split('.')[1])
             ix = bport.get(str(lp), lp)
             if ix in ifs and ifs[ix]['name'] not in nbr:
                 nbr[ifs[ix]['name']] = (v, '', 'LLDP')
-        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=nbr, metrics=metrics)
+        return nbr
+
+    def poll(self, now):
+        system, ifs, warn, metrics = self._system(), self._interfaces(), [], {}
+        def optional(label, fn, default):
+            try:
+                return fn()
+            except Exception as e:
+                warn.append('%s: %s' % (label, e))
+                return default
+        if self.kind == 'firewall':
+            g = lambda k: self.get(O[k])
+            def fw():
+                system.update(name=g('sfName') or system['name'], ios='SFOS ' + g('sfFw'), model='Sophos XG 3100')
+                for key, o in (('mem_pct', 'sfMem'), ('disk_pct', 'sfDisk'), ('live_users', 'sfLive')):
+                    v = re.sub(r'\D.*', '', g(o) or '')
+                    if v:
+                        metrics[key] = float(v)
+            optional('sophos health', fw, None)
+            return dict(system=system, ifs=ifs, macs=[], arp={}, nbr={}, metrics=metrics, warnings=warn)
+        cpu = optional('cpu', lambda: [int(v) for v in self.walk(O['cpu1min']).values() if v.isdigit()], [])
+        if cpu:
+            metrics['cpu_pct'] = float(max(cpu))
+        macs = optional('mac table', lambda: self._macs(ifs), [])
+        arp = optional('arp', self._arp, {})
+        nbr = optional('cdp/lldp', lambda: self._neighbors(ifs), {})
+        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=nbr, metrics=metrics, warnings=warn)
 
 
 # ------------------------------------------------------------------ sample

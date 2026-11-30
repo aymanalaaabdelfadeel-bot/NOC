@@ -4,7 +4,10 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS metrics(ts INT, sw TEXT, key TEXT, value REAL);
 CREATE INDEX IF NOT EXISTS ix_m ON metrics(sw,key,ts);
 CREATE TABLE IF NOT EXISTS switches(kind TEXT, name TEXT PRIMARY KEY, host TEXT, model TEXT, ios TEXT, descr TEXT,
-  uptime_s INT, last_ok REAL, last_err TEXT, last_poll REAL);
+  uptime_s INT, last_ok REAL, last_err TEXT, last_poll REAL, warn TEXT);
+-- Shared inventory (switches table) + generic event stream: a future SOC view (logs, alerts) reads the same devices.
+CREATE TABLE IF NOT EXISTS events(ts INT, device TEXT, source TEXT, severity INT, kind TEXT, message TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS ix_e ON events(ts, device);
 CREATE TABLE IF NOT EXISTS ports(sw TEXT, name TEXT, ifindex INT, speed_mbps INT, admin INT, oper INT, alias TEXT,
   neighbor TEXT, neighbor_info TEXT, PRIMARY KEY(sw,name));
 CREATE TABLE IF NOT EXISTS samples(ts INT, sw TEXT, port TEXT, in_bps REAL, out_bps REAL, util REAL, errs INT,
@@ -33,9 +36,9 @@ class Store:
         """Store one poll. Bandwidth = counter delta / elapsed, with 64-bit wrap and reset handling."""
         with self.lock:
             d, s = self.db, data['system']
-            d.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+            d.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",
                       (cfg.get('kind', 'switch'), sw, cfg.get('host', ''), s.get('model', ''), s.get('ios', ''), s.get('descr', ''),
-                       s.get('uptime_s', 0), now, now))
+                       s.get('uptime_s', 0), now, now, '; '.join(data.get('warnings', [])) or None))
             for ix, p in data['ifs'].items():
                 nb = data['nbr'].get(p['name'])
                 d.execute("INSERT OR REPLACE INTO ports VALUES(?,?,?,?,?,?,?,?,?)",
@@ -69,7 +72,7 @@ class Store:
 
     def fail(self, sw, cfg, err, now):
         with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO switches(name,host) VALUES(?,?)", (sw, cfg.get('host', '')))
+            self.db.execute("INSERT OR IGNORE INTO switches(name,host,kind) VALUES(?,?,?)", (sw, cfg.get('host', ''), cfg.get('kind', 'switch')))
             self.db.execute("UPDATE switches SET last_err=?, last_poll=? WHERE name=?", (str(err)[:300], now, sw))
             self.db.commit()
 
