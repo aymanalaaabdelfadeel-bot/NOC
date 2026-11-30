@@ -1,5 +1,5 @@
 """Data sources: SnmpSource (real switch, read-only) and SimSource (sample data)."""
-import math, random, re, subprocess, time
+import atexit, math, os, random, re, shutil, subprocess, tempfile, time
 
 PHYS = re.compile(r'^(Gi|Te|Fa|Twe|Fo|Eth|Po)\d', re.I)
 FW_PHYS = re.compile(r'^(Port|eth|LAG|bridge|wan|lan)', re.I)
@@ -33,24 +33,49 @@ class SnmpSource:
         self.cfg = cfg
         self.host = cfg['host']
         self.kind = cfg.get('kind', 'switch')  # switch | nexus | firewall
+        self._confs = {}
 
     def _auth(self, community_suffix=''):
+        """Non-secret options only. Secrets (community, auth/priv passphrases) never go on argv, where `ps` shows
+        them to every local user; they are written to a private snmp.conf (see _conf_dir)."""
         c = self.cfg
         if c.get('version', '2c') == '3':
             a = ['-v3', '-l', c.get('level', 'authPriv'), '-u', c['user']]
             if c.get('level', 'authPriv') != 'noAuthNoPriv':
-                a += ['-a', c.get('auth_proto', 'SHA'), '-A', c['auth_pass']]
+                a += ['-a', c.get('auth_proto', 'SHA')]
             if c.get('level', 'authPriv') == 'authPriv':
-                a += ['-x', c.get('priv_proto', 'AES'), '-X', c['priv_pass']]
+                a += ['-x', c.get('priv_proto', 'AES')]
             if community_suffix:  # per-VLAN context
                 a += ['-n', 'vlan-' + community_suffix.lstrip('@')]
             return a
-        return ['-v2c', '-c', c['community'] + community_suffix]
+        return ['-v2c']
+
+    def _conf_dir(self, suffix=''):
+        """Directory (mode 0700) holding a 0600 snmp.conf with this device's secrets, used via SNMPCONFPATH."""
+        d = self._confs.get(suffix)
+        if d:
+            return d
+        c = self.cfg
+        if c.get('version', '2c') == '3':
+            sec = {'defAuthPassphrase': c.get('auth_pass', ''), 'defPrivPassphrase': c.get('priv_pass', '')}
+        else:
+            sec = {'defCommunity': c['community'] + suffix}
+        for k, v in sec.items():
+            if any(ch in v for ch in '\r\n\0'):
+                raise DeviceError('%s contains a line break; refusing to write it to the SNMP config' % k)
+        d = tempfile.mkdtemp(prefix='noc-snmp-')  # mkdtemp creates it 0700
+        atexit.register(shutil.rmtree, d, True)
+        fd = os.open(os.path.join(d, 'snmp.conf'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(''.join('%s %s\n' % (k, v) for k, v in sec.items() if v))
+        self._confs[suffix] = d
+        return d
 
     def _run(self, tool, oid, suffix='', extra=()):
         cmd = [tool, '-On', '-Oq', '-t', '3', '-r', '1', *extra, *self._auth(suffix), self.host, oid]
+        env = dict(os.environ, SNMPCONFPATH=self._conf_dir(suffix))
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=self.cfg.get('walk_timeout', 60))
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=self.cfg.get('walk_timeout', 60))
         except FileNotFoundError:
             raise DeviceError('net-snmp tools not installed (snmpget/snmpbulkwalk); install the "snmp" package')
         except subprocess.TimeoutExpired:

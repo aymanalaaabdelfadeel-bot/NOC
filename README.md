@@ -49,7 +49,7 @@ snmp-server view NOC-VIEW iso included
 snmp-server community <READONLYSTRING> RO      ! only if you use v2c
 ```
 
-Restrict the SNMP source to the NOC server with an ACL. Do not commit `config.json` (it is git-ignored).
+Restrict the SNMP source to the NOC server with an ACL. Do not commit `config.json` (it is git-ignored); `chmod 600 config.json` (NOC warns if others can read it). SNMP secrets are never put on a command line: NOC writes them to a private 0600 `snmp.conf` in a 0700 temp directory and points net-snmp at it with `SNMPCONFPATH`. Avoid line breaks in passphrases.
 
 Tests: `python3 test_counters.py` and `python3 test_snmp_parse.py` (the second runs the real SNMP code against fake net-snmp tools).
 

@@ -86,4 +86,43 @@ class Csrf(unittest.TestCase):
         self.assertEqual([r[0] for r in self.labels()], ['HACKED'])
 
 
+class SnmpSecretsOffArgv(unittest.TestCase):
+    FAKE = '''#!/usr/bin/env python3
+import json, os, stat, sys
+conf = os.path.join(os.environ.get('SNMPCONFPATH', ''), 'snmp.conf')
+rec = dict(argv=sys.argv[1:], conf=open(conf).read() if os.path.exists(conf) else None,
+           mode=stat.S_IMODE(os.stat(conf).st_mode) if os.path.exists(conf) else None)
+open(%r, 'w').write(json.dumps(rec))
+print('.1.3.6.1.2.1.1.1.0 x')
+'''
+
+    def run_fake(self, cfg):
+        import json, os, stat, tempfile
+        from sources import SnmpSource
+        d = tempfile.mkdtemp(); out = os.path.join(d, 'rec.json')
+        for tool in ('snmpget', 'snmpbulkwalk'):
+            p = os.path.join(d, tool); open(p, 'w').write(self.FAKE % out); os.chmod(p, 0o755)
+        old = os.environ['PATH']; os.environ['PATH'] = d + os.pathsep + old
+        try:
+            SnmpSource(cfg).get('1.3.6.1.2.1.1.1.0')
+        finally:
+            os.environ['PATH'] = old
+        return json.load(open(out))
+
+    def test_v3_passphrases_not_in_argv(self):
+        rec = self.run_fake(dict(host='1.2.3.4', version='3', user='noc-ro', auth_pass='AUTHSECRET1', priv_pass='PRIVSECRET2'))
+        self.assertNotIn('AUTHSECRET1', ' '.join(rec['argv'])); self.assertNotIn('PRIVSECRET2', ' '.join(rec['argv']))
+        self.assertIn('defAuthPassphrase AUTHSECRET1', rec['conf']); self.assertIn('defPrivPassphrase PRIVSECRET2', rec['conf'])
+        self.assertEqual(rec['mode'], 0o600)
+
+    def test_v2c_community_not_in_argv(self):
+        rec = self.run_fake(dict(host='1.2.3.4', community='COMMSECRET'))
+        self.assertNotIn('COMMSECRET', ' '.join(rec['argv'])); self.assertIn('defCommunity COMMSECRET', rec['conf'])
+
+    def test_secret_with_newline_is_refused(self):
+        from sources import SnmpSource, DeviceError
+        with self.assertRaises(DeviceError):
+            SnmpSource(dict(host='h', version='3', user='u', auth_pass='a\ndefCommunity x', priv_pass='p')).get('1.3')
+
+
 unittest.main() if __name__ == '__main__' else None

@@ -38,6 +38,9 @@ def main():
                 dict(name='SW-3850-ICU-01', host='10.0.0.11', mode='sample'), dict(name='SW-3850-LAB-02', host='10.0.0.12', mode='sample')]
         db, interval = ':memory:', 60
     else:
+        import os, stat
+        if os.stat(args[1]).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            print('WARNING: %s holds SNMP secrets and is readable by other users; run: chmod 600 %s' % (args[1], args[1]), file=sys.stderr)
         cfg = json.load(open(args[1]))
         host, _ = resolve_listen(sys.argv[1:], cfg)
         cfgs, db, interval, port = cfg['switches'], cfg.get('db', 'noc.db'), cfg.get('interval', 60), cfg.get('port', 8765)
