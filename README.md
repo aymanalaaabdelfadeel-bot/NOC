@@ -11,7 +11,7 @@ This is the start of a NOC server. The first prototype covers **one switch, read
 - Stores interface counters in SQLite and computes **bandwidth (in/out) and utilisation** per port. 64-bit counter wrap is handled.
 - Dashboard: switch status, IOS version, uptime, ports up, total traffic graph, one graph per port.
 - Per-port table showing **what is on each port**, from CDP/LLDP neighbours, the MAC table and ARP (name, IP, MAC, VLAN).
-- **Editable port names** (stored in NOC; nothing is written to the switch).
+- **Port names**: each port is named after the connected device by default (CDP/LLDP neighbour, then MAC/ARP, else "Not identified"). You can override any name; yours wins and is marked "set by you". Overrides are stored in NOC only; nothing is written to the switch.
 - **Formatted report** per switch (24 h averages and peaks, errors, devices per port). Print it to PDF from the browser, or download CSV.
 - A **demo mode** with simulated switches, so you can see it without touching your network.
 

@@ -123,6 +123,26 @@ class App:
             d.setdefault(r['port'], []).append(r)
         return d
 
+    def eff_name(self, lab, port, nb_name, eps):
+        """Port name: his manual name wins, then LLDP/CDP neighbour, then MAC/ARP device, else not identified.
+        Returns (name, source) with source in manual / neighbor / device / none."""
+        if lab.get(port):
+            return lab[port], 'manual'
+        if nb_name:
+            return nb_name, 'neighbor'
+        names = [e['host'] or e['ip'] for e in (eps or []) if (e['host'] or e['ip'])]
+        if names:
+            return (names[0] if len(eps) == 1 else '%s +%d more' % (names[0], len(eps) - 1)), 'device'
+        if eps:
+            return ('%s (MAC only)' % eps[0]['mac']) if len(eps) == 1 else '%d devices (MAC only)' % len(eps), 'device'
+        return 'Not identified', 'none'
+
+    @staticmethod
+    def name_html(name, src):
+        tag = {'manual': 'set by you', 'neighbor': 'auto: CDP/LLDP', 'device': 'auto: MAC/ARP', 'none': ''}[src]
+        cls = ' class=muted' if src == 'none' else ''
+        return '<b%s>%s</b>%s' % (cls, E(name), ('<br><span class=tag>%s</span>' % tag) if tag else '')
+
     def identity(self, port, nb, eps):
         parts = []
         if nb:
@@ -166,13 +186,14 @@ class App:
             nb = (p['neighbor'], (p['neighbor_info'] or ''), '') if p['neighbor'] else None
             nb = (p['neighbor'], (p['neighbor_info'] or '').split(' via ')[0], '') if nb else None
             lb = lab.get(p['name'], '')
-            form = '<form method=post action="/rename" style="display:flex;gap:4px"><input type=hidden name=sw value="%s"><input type=hidden name=port value="%s"><input type=text name=label value="%s" placeholder="%s"><button>Save</button></form>' % (E(sw), E(p['name']), E(lb), E(p['alias'] or 'name this port'))
+            en, es = self.eff_name(lab, p['name'], p['neighbor'], eps.get(p['name']))
+            form = '<form method=post action="/rename" style="display:flex;gap:4px"><input type=hidden name=sw value="%s"><input type=hidden name=port value="%s"><input type=text name=label value="%s" placeholder="%s"><button>Save</button></form>' % (E(sw), E(p['name']), E(lb), E('override name' if es != 'manual' else 'clear to use auto name'))
             sp = '%g G' % (p['speed_mbps'] / 1000) if p['speed_mbps'] >= 1000 else '%d M' % p['speed_mbps']
-            trs += '<tr><td><a href="/switch/%s/port/%s"><b>%s</b></a></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
-                E(sw), urllib.parse.quote(p['name'], safe=''), E(p['name']), pill(p['oper'], p['admin']), sp,
+            trs += '<tr><td><a href="/switch/%s/port/%s"><b>%s</b></a></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
+                E(sw), urllib.parse.quote(p['name'], safe=''), E(p['name']), self.name_html(en, es), pill(p['oper'], p['admin']), sp,
                 utilbar(l['util']) if l else '', (human(l['in_bps']) + ' / ' + human(l['out_bps'])) if l else '',
                 spark(self.hist(sw, p['name'], time.time() - 3600)), self.identity(p['name'], nb, eps.get(p['name'])), form)
-        body += '<div class=card><h2>Ports</h2><table><tr><th>Port<th>Status<th>Speed<th>Utilisation<th>In / Out<th>Last hour<th>Connected device<th>Port name</tr>%s</table><p class=muted>Names are stored in NOC only. Nothing is written to the switch.</p></div>' % trs
+        body += '<div class=card><h2>Ports</h2><table><tr><th>Port<th>Name<th>Status<th>Speed<th>Utilisation<th>In / Out<th>Last hour<th>Connected device<th>Override name</tr>%s</table><p class=muted>Names default to the connected device. Your override is stored in NOC only; nothing is written to the switch.</p></div>' % trs
         return page(sw, body, self.demo)
 
     def port(self, sw, name):
@@ -183,8 +204,9 @@ class App:
         eps = self.endpoints(sw).get(name, [])
         pk = max([r['in_bps'] for r in h] + [0]), max([r['out_bps'] for r in h] + [0])
         avg = (sum(r['util'] for r in h) / len(h)) if h else 0
-        body = '<h1>%s %s <span class=muted>on <a href="/switch/%s">%s</a></span></h1><div class=muted>%s</div>' % (
-            E(name), pill(p['oper'], p['admin']), E(sw), E(sw), E(self.labels(sw).get(name, p['alias'] or '')))
+        en, es = self.eff_name(self.labels(sw), name, p['neighbor'], eps)
+        body = '<h1>%s %s <span class=muted>on <a href="/switch/%s">%s</a></span></h1><div style="font-size:16px;margin:4px 0">%s</div>' % (
+            E(name), pill(p['oper'], p['admin']), E(sw), E(sw), self.name_html(en, es).replace('<br>', ' '))
         body += '<div class=kpis><div class=kpi><b>%s</b><span>peak in</span></div><div class=kpi><b>%s</b><span>peak out</span></div><div class=kpi><b>%.1f%%</b><span>average utilisation</span></div></div>' % (human(pk[0]), human(pk[1]), avg)
         body += '<div class=card><h2>Bandwidth, last 6 hours</h2><div class=legend><span><i style="background:#2563eb"></i>in</span><span><i style="background:#16a34a"></i>out</span></div>%s</div>' % chart(h)
         body += '<div class=card><h2>Utilisation, last 6 hours</h2>%s</div>' % chart([dict(ts=r['ts'], in_bps=r['util'], out_bps=0) for r in h]).replace('bps', '%')
@@ -200,7 +222,8 @@ class App:
         for p in ports:
             a = self.s.q("SELECT avg(in_bps) ai, avg(out_bps) ao, max(in_bps) mi, max(out_bps) mo, max(util) mu, max(errs)-min(errs) er FROM samples WHERE sw=? AND port=? AND ts>=?", sw, p['name'], since)[0]
             ds = ['%s (%s)' % (e['host'] or e['ip'] or e['mac'], e['ip'] or e['mac']) for e in eps.get(p['name'], [])]
-            out.append(dict(port=p['name'], name=lab.get(p['name'], ''), status='disabled' if p['admin'] == 2 else 'up' if p['oper'] == 1 else 'down',
+            en, es = self.eff_name(lab, p['name'], p['neighbor'], eps.get(p['name']))
+            out.append(dict(port=p['name'], name=en, nsrc=es, status='disabled' if p['admin'] == 2 else 'up' if p['oper'] == 1 else 'down',
                             speed=p['speed_mbps'], neighbor=p['neighbor'] or '', devices='; '.join(ds), avg_in=a['ai'] or 0, avg_out=a['ao'] or 0,
                             peak_in=a['mi'] or 0, peak_out=a['mo'] or 0, peak_util=a['mu'] or 0, errors=a['er'] or 0))
         return out
@@ -215,7 +238,7 @@ class App:
         trs = ''
         for x in rows:
             trs += '<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s / %s</td><td>%s / %s</td><td>%.1f%%</td><td>%s</td></tr>' % (
-                E(x['port']), E(x['name']), '<span class="pill %s">%s</span>' % ({'up': 'up', 'down': 'down'}.get(x['status'], 'dis'), x['status']),
+                E(x['port']), self.name_html(x['name'], x['nsrc']).replace('<br>', ' '), '<span class="pill %s">%s</span>' % ({'up': 'up', 'down': 'down'}.get(x['status'], 'dis'), x['status']),
                 ('%gG' % (x['speed'] / 1000)) if x['speed'] >= 1000 else '%dM' % x['speed'], E(x['neighbor']) or '-', E(x['devices']) or '<span class=muted>none</span>',
                 human(x['avg_in']), human(x['avg_out']), human(x['peak_in']), human(x['peak_out']), x['peak_util'], x['errors'])
         css = CSS + "@media print{header,.noprint{display:none}body{background:#fff}main{padding:0}.card{border:0;padding:0}}@page{size:A4 landscape;margin:12mm}"
@@ -234,7 +257,7 @@ class App:
         w = csv.writer(o)
         w.writerow(['port', 'name', 'status', 'speed_mbps', 'neighbor', 'devices', 'avg_in_bps', 'avg_out_bps', 'peak_in_bps', 'peak_out_bps', 'peak_util_pct', 'errors'])
         for x in rows:
-            w.writerow([x['port'], x['name'], x['status'], x['speed'], x['neighbor'], x['devices'], int(x['avg_in']), int(x['avg_out']), int(x['peak_in']), int(x['peak_out']), round(x['peak_util'], 2), x['errors']])
+            w.writerow([x['port'], x['name'] if x['nsrc'] != 'none' else '',  x['status'], x['speed'], x['neighbor'], x['devices'], int(x['avg_in']), int(x['avg_out']), int(x['peak_in']), int(x['peak_out']), round(x['peak_util'], 2), x['errors']])
         return o.getvalue()
 
 
