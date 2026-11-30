@@ -8,6 +8,13 @@ from i18n import localize
 E = html.escape
 
 
+def csv_safe(v):
+    """Stop spreadsheet formula injection: a text cell starting with = + - @ tab or CR gets a leading apostrophe."""
+    if isinstance(v, str) and v[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + v
+    return v
+
+
 def human(bps):
     for u, d in (('Gbps', 1e9), ('Mbps', 1e6), ('Kbps', 1e3)):
         if bps >= d:
@@ -264,7 +271,7 @@ class App:
         w = csv.writer(o)
         w.writerow(['port', 'name', 'status', 'speed_mbps', 'neighbor', 'devices', 'avg_in_bps', 'avg_out_bps', 'peak_in_bps', 'peak_out_bps', 'peak_util_pct', 'errors'])
         for x in rows:
-            w.writerow([x['port'], x['name'] if x['nsrc'] != 'none' else '',  x['status'], x['speed'], x['neighbor'], x['devices'], int(x['avg_in']), int(x['avg_out']), int(x['peak_in']), int(x['peak_out']), round(x['peak_util'], 2), x['errors']])
+            w.writerow([csv_safe(c) for c in [x['port'], x['name'] if x['nsrc'] != 'none' else '', x['status'], x['speed'], x['neighbor'], x['devices'], int(x['avg_in']), int(x['avg_out']), int(x['peak_in']), int(x['peak_out']), round(x['peak_util'], 2), x['errors']]])
         return o.getvalue()
 
 

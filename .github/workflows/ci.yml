@@ -14,6 +14,7 @@ jobs:
         run: |
           python test_counters.py
           python test_snmp_parse.py
+          python test_security.py
       - name: Web smoke test (demo mode serves every page)
         run: |
           python app.py demo > demo.log 2>&1 &
