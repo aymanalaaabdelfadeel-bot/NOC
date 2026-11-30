@@ -17,6 +17,10 @@ This is the start of a NOC server. Read-only monitoring for Catalyst 3850 switch
 
 ![report](docs/report.png)
 
+## Network exposure
+
+By default NOC listens on **127.0.0.1 only**, in demo and real mode. It has **no login and no TLS**. To reach it from other machines pass `--listen 0.0.0.0` (or set `"listen"` in config) and put an authenticating reverse proxy with HTTPS (for example nginx with basic auth or SSO) or a firewall rule in front. Do not expose it directly: it shows device names, IPs, MACs and software versions, and lets anyone rename ports.
+
 ## Language
 
 The console is Arabic by default (right-to-left). The link at the top switches to English and back; the choice is remembered in a cookie. Device names, IPs, MACs, models, port names and protocol names are never translated. CSV downloads keep English column names for use in Excel.

@@ -30,4 +30,25 @@ class CsvInjection(unittest.TestCase):
         self.assertTrue(any(c.startswith("'" + EVIL) for c in cells))  # name kept, just defused
 
 
+class Listen(unittest.TestCase):
+    def test_default_is_loopback(self):
+        from app import resolve_listen
+        self.assertEqual(resolve_listen(['demo'])[0], '127.0.0.1')
+        self.assertEqual(resolve_listen(['run', 'c.json'], {})[0], '127.0.0.1')
+
+    def test_explicit_flag_required_to_expose(self):
+        from app import resolve_listen
+        self.assertEqual(resolve_listen(['demo', '--listen', '0.0.0.0']), ('0.0.0.0', ['demo']))
+        self.assertEqual(resolve_listen(['--listen', '10.1.1.5', 'run', 'c.json']), ('10.1.1.5', ['run', 'c.json']))
+
+    def test_default_server_binds_loopback_only(self):
+        from app import make_server, resolve_listen
+        app, _ = seeded_app()
+        srv = make_server(resolve_listen(['demo'])[0], 0, app)
+        try:
+            self.assertEqual(srv.server_address[0], '127.0.0.1')
+        finally:
+            srv.server_close()
+
+
 unittest.main() if __name__ == '__main__' else None

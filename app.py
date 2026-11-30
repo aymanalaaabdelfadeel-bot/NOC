@@ -10,8 +10,27 @@ from poller import Poller
 from web import App, make_handler
 
 
+def resolve_listen(argv, cfg=None):
+    """Return (host, remaining argv). Loopback unless --listen HOST is given (or "listen" in config).
+    The console has no login and no TLS, so exposing it needs an authenticating reverse proxy in front."""
+    argv = list(argv)
+    host = (cfg or {}).get('listen') or '127.0.0.1'
+    if '--listen' in argv:
+        i = argv.index('--listen')
+        if i + 1 >= len(argv):
+            raise SystemExit('--listen needs an address, e.g. --listen 0.0.0.0')
+        host = argv[i + 1]
+        del argv[i:i + 2]
+    return host, argv
+
+
+def make_server(host, port, application):
+    return ThreadingHTTPServer((host, port), make_handler(application))
+
+
 def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else 'demo'
+    host, args = resolve_listen(sys.argv[1:])
+    mode = args[0] if args else 'demo'
     port = 8765
     if mode == 'demo':
         cfgs = [dict(name='XG3100-FW', host='10.0.0.1', kind='firewall', mode='sample'),
@@ -19,7 +38,8 @@ def main():
                 dict(name='SW-3850-ICU-01', host='10.0.0.11', mode='sample'), dict(name='SW-3850-LAB-02', host='10.0.0.12', mode='sample')]
         db, interval = ':memory:', 60
     else:
-        cfg = json.load(open(sys.argv[2]))
+        cfg = json.load(open(args[1]))
+        host, _ = resolve_listen(sys.argv[1:], cfg)
         cfgs, db, interval, port = cfg['switches'], cfg.get('db', 'noc.db'), cfg.get('interval', 60), cfg.get('port', 8765)
     store = Store(db)
     srcs = {c['name']: (SimSource(c) if c.get('mode') == 'sample' else SnmpSource(c)) for c in cfgs}
@@ -31,8 +51,10 @@ def main():
     else:
         poller.poll_all()
     threading.Thread(target=poller.run_forever, daemon=True).start()
-    print('NOC on http://localhost:%d' % port)
-    ThreadingHTTPServer(('0.0.0.0', port), make_handler(App(store, cfgs, mode == 'demo'))).serve_forever()
+    if host not in ('127.0.0.1', '::1', 'localhost'):
+        print('WARNING: listening on %s. NOC has NO login and NO TLS. Put an authenticating reverse proxy (nginx + basic auth/SSO + HTTPS) or a firewall rule in front.' % host)
+    print('NOC on http://%s:%d' % (host, port))
+    make_server(host, port, App(store, cfgs, mode == 'demo')).serve_forever()
 
 
 if __name__ == '__main__':
