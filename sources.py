@@ -2,6 +2,7 @@
 import math, random, re, subprocess, time
 
 PHYS = re.compile(r'^(Gi|Te|Fa|Twe|Fo|Eth|Po)\d', re.I)
+FW_PHYS = re.compile(r'^(Port|eth|LAG|bridge|wan|lan)', re.I)
 
 # ---------------------------------------------------------------- real SNMP
 O = dict(
@@ -14,7 +15,11 @@ O = dict(
     dot1dFdbPort='1.3.6.1.2.1.17.4.3.1.2', arpMac='1.3.6.1.2.1.4.22.1.2',
     lldpName='1.0.8802.1.1.2.1.4.1.1.9', lldpPortDesc='1.0.8802.1.1.2.1.4.1.1.8',
     cdpId='1.3.6.1.4.1.9.9.23.1.2.1.1.6', cdpPlat='1.3.6.1.4.1.9.9.23.1.2.1.1.8',
-    vtpVlan='1.3.6.1.4.1.9.9.46.1.3.1.1.2')
+    vtpVlan='1.3.6.1.4.1.9.9.46.1.3.1.1.2',
+    cpu1min='1.3.6.1.4.1.9.9.109.1.1.1.1.7',          # CISCO-PROCESS-MIB cpmCPUTotal1minRev (3850 and Nexus)
+    sfName='1.3.6.1.4.1.2604.5.1.1.1.0', sfFw='1.3.6.1.4.1.2604.5.1.1.3.0',  # SFOS-FIREWALL-MIB (Sophos)
+    sfUp='1.3.6.1.4.1.2604.5.1.2.2.0', sfLive='1.3.6.1.4.1.2604.5.1.2.6.0',
+    sfDisk='1.3.6.1.4.1.2604.5.1.2.4.2.0', sfMem='1.3.6.1.4.1.2604.5.1.2.5.2.0')
 
 
 class SnmpSource:
@@ -23,6 +28,7 @@ class SnmpSource:
     def __init__(self, cfg):
         self.cfg = cfg
         self.host = cfg['host']
+        self.kind = cfg.get('kind', 'switch')  # switch | nexus | firewall
 
     def _auth(self, community_suffix=''):
         c = self.cfg
@@ -73,12 +79,22 @@ class SnmpSource:
         ein, eout = w(O['ifInErr']), w(O['ifOutErr'])
         ifs = {}
         for idx, nm in names.items():
-            if not PHYS.match(nm):
+            if not (FW_PHYS if self.kind == 'firewall' else PHYS).match(nm):
                 continue
             num = lambda d: int(re.sub(r'\D.*', '', d.get(idx, '0')) or 0)
             ifs[int(idx)] = dict(name=nm, alias=alias.get(idx, ''), speed_mbps=num(spd),
                                  admin=num(adm) or 1, oper=num(opr) or 2, in_oct=num(ain), out_oct=num(aout),
                                  in_err=num(ein), out_err=num(eout))
+        metrics = {}
+        if self.kind == 'firewall':
+            g = lambda k: self.get(O[k])
+            system.update(name=g('sfName') or system['name'], ios='SFOS ' + g('sfFw'), model='Sophos XG 3100')
+            for key, o in (('mem_pct', 'sfMem'), ('disk_pct', 'sfDisk'), ('live_users', 'sfLive')):
+                v = re.sub(r'\D.*', '', g(o) or '')
+                if v: metrics[key] = float(v)
+            return dict(system=system, ifs=ifs, macs=[], arp={}, nbr={}, metrics=metrics)
+        cpu = [int(v) for v in w(O['cpu1min']).values() if v.isdigit()]
+        if cpu: metrics['cpu_pct'] = float(max(cpu))
         # MAC table. Cisco keeps one FDB per VLAN, so walk each VLAN via community@vlan / context.
         bport = {k: int(v) for k, v in w(O['bridgePort']).items()}
         macs = []
@@ -109,60 +125,66 @@ class SnmpSource:
             ix = bport.get(str(lp), lp)
             if ix in ifs and ifs[ix]['name'] not in nbr:
                 nbr[ifs[ix]['name']] = (v, '', 'LLDP')
-        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=nbr)
+        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=nbr, metrics=metrics)
 
 
 # ------------------------------------------------------------------ sample
-class SimSource:
-    """Pretends to be a Catalyst 3850 so the app can be shown without a network."""
-    NAMES = ['PACS-Server', 'RIS-Workstation', 'CCU-Nurse-PC', 'CCU-Bedside-PC', 'Lab-Analyzer', 'Printer-HP-ICU',
-             'AP-Floor3-A', 'AP-Floor3-B', 'IPPhone-3001', 'IPPhone-3002', 'Reception-PC', 'Pharmacy-PC',
-             'CT-Console', 'Xray-DR-Room1', 'Camera-Corridor-3', 'Fingerprint-FaceID2']
+SERVERS = ['SRV-PACS', 'SRV-FILESHARE-NILEHOPE', 'SRV-DC01', 'SRV-VEEAM', 'SRV-HIS-DB', 'SRV-HYPERV-01']
+USERDEV = ['PACS-Server', 'RIS-Workstation', 'CCU-Nurse-PC', 'CCU-Bedside-PC', 'Lab-Analyzer', 'Printer-HP-ICU',
+           'AP-Floor3-A', 'AP-Floor3-B', 'IPPhone-3001', 'IPPhone-3002', 'Reception-PC', 'Pharmacy-PC',
+           'CT-Console', 'Xray-DR-Room1', 'Camera-Corridor-3', 'Fingerprint-FaceID2']
 
+
+class SimSource:
+    """Pretends to be a Catalyst 3850, a Nexus core or a Sophos XG so NOC can be shown without a network."""
     def __init__(self, cfg):
-        self.cfg = cfg
-        r = random.Random(cfg['name'])
-        self.r = r
-        self.n = 24
-        self.cnt = {}
-        self.ports = {}
-        self.t0 = cfg.get('boot', time.time() - 86400 * 41)
-        for i in range(1, self.n + 1):
-            name = 'Gi1/0/%d' % i
-            up = i <= 17 or i in (21,)
-            kind = 'user'
-            nb = None
-            if i in (23, 24):
-                name, kind, up = 'Te1/1/%d' % (i - 22), 'uplink', i == 23
-            self.ports[i] = dict(name=name, kind=kind, up=up, speed=10000 if kind == 'uplink' else 1000,
-                                 base=r.uniform(0.02, 0.35) * (3 if kind == 'uplink' else 1) * 1e7,
-                                 phase=r.uniform(0, 6.28), disabled=(i == 20), err=r.random() < .08)
-            if i == 20:
-                self.ports[i]['up'] = False
-            if i == 17:
-                self.ports[i]['up'] = True
-            self.cnt[i] = [r.randint(10**11, 10**12), r.randint(10**10, 10**11), 0, 0]
-        self.ports[19]['up'] = True
-        self._last = None
+        self.cfg, self.kind = cfg, cfg.get('kind', 'switch')
+        r = self.r = random.Random(cfg['name'])
+        self.t0 = time.time() - 86400 * (41 if self.kind == 'switch' else 120)
+        self.ports, self.dev, self.nbr, self.cnt = {}, {}, {}, {}
         mac = lambda i: '00:1b:%02x:%02x:%02x:%02x' % (r.randint(0, 255), r.randint(0, 255), 0x10 + i, r.randint(0, 255))
-        self.dev = {}
-        k = 0
-        for i in range(1, 17):
-            self.dev[i] = [(mac(i), '10.20.%d.%d' % (10 + i % 4, 20 + i), self.NAMES[k % len(self.NAMES)])]
-            k += 1
-        self.dev[19] = [(mac(19), '10.20.14.%d' % (30 + j), 'Floor3-Desktop-%d' % j) for j in range(1, 6)]
-        self.dev[17] = [(mac(17), '10.20.10.9', 'Mini-Switch-Ward3')]
-        self.dev[21] = [(mac(21), '10.20.12.200', 'Printer-Xerox-Corridor')]
+        def add(i, name, up, speed, base, alias='', disabled=False, err=False):
+            self.ports[i] = dict(name=name, up=up, speed=speed, base=base * r.uniform(.3, 1.3), alias=alias,
+                                 disabled=disabled, err=err, phase=r.uniform(0, 6.28))
+            self.cnt[i] = [r.randint(10**11, 10**12), r.randint(10**10, 10**11), 0, 0]
+        if self.kind == 'switch':
+            for i in range(1, 23):
+                add(i, 'Gi1/0/%d' % i, i <= 17 or i in (19, 21), 1000, 1.2e7, disabled=(i == 20), err=(i == 5))
+            add(23, 'Te1/1/1', True, 10000, 6e7, 'to-core-nexus'); add(24, 'Te1/1/2', False, 10000, 0)
+            for i in range(1, 17):
+                self.dev[i] = [(mac(i), '10.20.%d.%d' % (10 + i % 4, 20 + i), USERDEV[(i - 1) % len(USERDEV)])]
+            self.dev[19] = [(mac(19), '10.20.14.%d' % (30 + j), 'Floor3-Desktop-%d' % j) for j in range(1, 6)]
+            self.dev[17] = [(mac(17), '10.20.10.9', 'Mini-Switch-Ward3')]
+            self.dev[21] = [(mac(21), '10.20.12.200', 'Printer-Xerox-Corridor')]
+            self.nbr = {'Te1/1/1': ('NEXUS-CORE-01', 'N9K-C93180YC-FX', 'CDP'), 'Gi1/0/7': ('AP-Floor3-A', 'AIR-AP2802I', 'CDP'),
+                        'Gi1/0/8': ('AP-Floor3-B', 'AIR-AP2802I', 'CDP'), 'Gi1/0/9': ('SEP00AABB3001', 'Cisco IP Phone 8845', 'LLDP')}
+            self.model, self.ios, self.os = 'WS-C3850-24XU', '16.9.4', 'Cisco IOS Software [Fuji], Catalyst L3 Switch Software, Version 16.9.4'
+        elif self.kind == 'nexus':
+            for i in range(1, 17):
+                add(i, 'Eth1/%d' % i, i <= 11, 10000, 8e7 if i <= 6 else 1.5e8)
+            for i, n in enumerate(SERVERS, 1):
+                self.dev[i] = [(mac(i), '10.10.1.%d' % (10 + i), n)]
+            for i, n in zip(range(7, 11), ['SW-3850-ICU-01', 'SW-3850-LAB-02', 'SW-3850-OPD-03', 'SW-3850-RAD-04']):
+                self.nbr['Eth1/%d' % i] = (n, 'WS-C3850-24XU', 'CDP'); self.ports[i]['alias'] = 'to-' + n
+            self.nbr['Eth1/11'] = ('XG3100-FW', 'Sophos XG 3100', 'LLDP'); self.ports[11]['alias'] = 'to-firewall'
+            self.model, self.ios, self.os = 'N9K-C93180YC-FX', '9.3(8)', 'Cisco Nexus Operating System (NX-OS) Software, Version 9.3(8)'
+        else:  # firewall
+            add(1, 'Port1', True, 1000, 2.2e7, 'LAN-to-core'); add(2, 'Port2', True, 1000, 1.0e7, 'WAN-ISP1')
+            add(3, 'Port3', True, 1000, 2e6, 'WAN-ISP2'); add(4, 'Port4', True, 1000, 3e6, 'DMZ')
+            add(5, 'Port5', False, 1000, 0); add(6, 'Port6', False, 1000, 0)
+            self.nbr = {'Port1': ('NEXUS-CORE-01', 'N9K-C93180YC-FX', 'LLDP')}
+            self.model, self.ios, self.os = 'Sophos XG 3100', 'SFOS 19.5.3 MR-3', 'Sophos Firewall XG 3100'
+        self._last = None
 
     def _rate(self, p, now):
         if not p['up']:
             return 0.0, 0.0
         h = (now % 86400) / 3600.0
-        day = 0.55 + 0.45 * math.sin((h - 9) / 24 * 6.2832 * 1.0 + p['phase'] * .05)
+        day = 0.55 + 0.45 * math.sin((h - 9) / 24 * 6.2832 + p['phase'] * .05)
         burst = 1 + (2.5 if int(now // 60 + p['phase'] * 10) % 17 == 0 else 0)
-        j = 0.8 + 0.4 * self.r.random()
-        out = p['base'] * day * burst * j
-        return min(out, p['speed'] * 1e6 / 8 * .95), min(out * 0.35 * (0.8 + 0.4 * self.r.random()), p['speed'] * 1e6 / 8)
+        out = p['base'] * day * burst * (0.8 + 0.4 * self.r.random())
+        cap = p['speed'] * 1e6 / 8
+        return min(out, cap * .95), min(out * 0.35 * (0.8 + 0.4 * self.r.random()), cap)
 
     def poll(self, now):
         dt = 60 if self._last is None else max(1, now - self._last)
@@ -174,19 +196,18 @@ class SimSource:
             c[0] += int(rin * dt); c[1] += int(rout * dt)
             if p['err'] and p['up'] and self.r.random() < .3:
                 c[2] += self.r.randint(1, 40)
-            ifs[i] = dict(name=p['name'], alias=('' if p['kind'] == 'user' else 'to-core-nexus'),
-                          speed_mbps=p['speed'], admin=2 if p['disabled'] else 1, oper=1 if p['up'] else 2,
-                          in_oct=c[0], out_oct=c[1], in_err=c[2], out_err=c[3])
-        macs, arp, nbr, hn = [], {}, {}, {}
+            ifs[i] = dict(name=p['name'], alias=p['alias'], speed_mbps=p['speed'], admin=2 if p['disabled'] else 1,
+                          oper=1 if p['up'] else 2, in_oct=c[0], out_oct=c[1], in_err=c[2], out_err=c[3])
+        macs, arp, hn = [], {}, {}
         for i, lst in self.dev.items():
-            for mac, ip, hname in lst:
-                macs.append((mac, self.ports[i]['name'], 20 + i % 4))
-                arp[mac] = ip
-        nbr['Te1/1/1'] = ('NEXUS-CORE-01', 'N9K-C93180YC-FX', 'CDP')
-        nbr['Gi1/0/7'] = ('AP-Floor3-A', 'AIR-AP2802I', 'CDP')
-        nbr['Gi1/0/8'] = ('AP-Floor3-B', 'AIR-AP2802I', 'CDP')
-        nbr['Gi1/0/9'] = ('SEP00AABB3001', 'Cisco IP Phone 8845', 'LLDP')
-        system = dict(name=self.cfg['name'], descr='Cisco IOS Software [Fuji], Catalyst L3 Switch Software (CAT3K_CAA-UNIVERSALK9-M), Version 16.9.4',
-                      ios='16.9.4', model='WS-C3850-24XU', uptime_s=int(now - self.t0))
-        self.hostnames = {mac: h for lst in self.dev.values() for mac, ip, h in lst}
-        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=nbr, hostnames=self.hostnames)
+            for m, ip, h in lst:
+                macs.append((m, self.ports[i]['name'], 20 + i % 4)); arp[m] = ip; hn[m] = h
+        h = (now % 86400) / 3600.0
+        load = 0.5 + 0.5 * math.sin((h - 9) / 24 * 6.2832)
+        metrics = {}
+        if self.kind == 'firewall':
+            metrics = dict(live_users=round(180 + 320 * load + self.r.randint(0, 20)), mem_pct=round(58 + 6 * load + self.r.random(), 1), disk_pct=34.0)
+        else:
+            metrics = dict(cpu_pct=round(6 + 14 * load + self.r.random() * 4))
+        system = dict(name=self.cfg['name'], descr=self.os, ios=self.ios, model=self.model, uptime_s=int(now - self.t0))
+        return dict(system=system, ifs=ifs, macs=macs, arp=arp, nbr=self.nbr, hostnames=hn, metrics=metrics)

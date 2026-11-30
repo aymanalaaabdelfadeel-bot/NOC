@@ -1,7 +1,7 @@
 # NOC
 
 Network monitor for a hospital network: Cisco Catalyst 3850 access switches, a Cisco Nexus core and a Sophos XG 3100 firewall.
-This is the start of a NOC server. The first prototype covers **one switch, read-only**.
+This is the start of a NOC server. Read-only monitoring for Catalyst 3850 switches, the Nexus core and the Sophos XG 3100 (all via SNMP; the demo simulates all three).
 
 ![dashboard](docs/dashboard.png)
 
@@ -49,11 +49,17 @@ Tests: `python3 test_counters.py`
 
 The SNMP collector has been written against the standard MIBs (IF-MIB, BRIDGE-MIB, CISCO-VTP, CDP, LLDP, IP-MIB) but **has not yet been run against a real 3850**. The first real poll may need small fixes (per-VLAN MAC table, v3 contexts). The sample mode and the graphs, report and storage are tested.
 
+## Device types
+
+Set `"kind"` per device in config: `switch` (default), `nexus`, `firewall`.
+- Catalyst / Nexus: IF-MIB counters, CPU (CISCO-PROCESS-MIB), MAC table, ARP, CDP, LLDP.
+- Sophos XG: interface counters plus SFOS-FIREWALL-MIB (firmware, uptime, memory %, disk %, live users). Enable SNMP on the firewall and allow the NOC server's IP. The SFOS MIB has **no concurrent-connection counter**, so that metric needs another source (planned, see roadmap).
+
 ## Roadmap
 
 1. Run against a real 3850, fix what the real device shows.
-2. Add all 3850s, then the Nexus core (NX-OS has its own MIB quirks).
-3. Sophos XG 3100: firewall status, interface traffic, **concurrent connections** and per-device activity, via its API.
+2. Add all 3850s and the Nexus core (code exists, untested on real hardware).
+3. Sophos XG 3100: **concurrent connections** and per-device activity via the XML API (port 4444, API access enabled, NOC server IP allowed).
 4. Servers on the core switch: show them as devices with their own graphs.
 5. Alerts (port down, high utilisation, errors).
 6. **Write actions, last and guarded:** create a VLAN on the core and push it to the other switches. Every change is shown as the exact commands first and only runs after approval. (Note: VTP could also propagate VLANs by itself, but it is risky on a production network, so NOC would push explicit commands instead.)

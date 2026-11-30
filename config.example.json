@@ -3,6 +3,8 @@
   "db": "noc.db",
   "port": 8765,
   "switches": [
+    {"name": "XG3100-FW", "host": "10.0.0.1", "kind": "firewall", "version": "2c", "community": "CHANGE_ME_READONLY"},
+    {"name": "NEXUS-CORE-01", "host": "10.0.0.2", "kind": "nexus", "version": "2c", "community": "CHANGE_ME_READONLY"},
     {"name": "SW-3850-ICU-01", "host": "10.0.0.11", "version": "2c", "community": "CHANGE_ME_READONLY"},
     {"name": "SW-3850-LAB-02", "host": "10.0.0.12", "version": "3", "user": "noc-ro", "level": "authPriv",
      "auth_proto": "SHA", "auth_pass": "CHANGE_ME", "priv_proto": "AES", "priv_pass": "CHANGE_ME"}

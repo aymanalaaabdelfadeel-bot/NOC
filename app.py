@@ -60,6 +60,7 @@ def spark(rows, w=110, h=26):
     return '<svg width=%d height=%d><polyline points="%s" fill=none stroke="#2563eb" stroke-width=1.3 /></svg>' % (w, h, pts)
 
 
+KINDS = {'switch': 'Catalyst switch', 'nexus': 'Nexus core', 'firewall': 'Sophos firewall'}
 CSS = """
 *{box-sizing:border-box}body{font:14px/1.45 -apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:0;background:#f4f6f9;color:#1b2430}
 header{background:#0f2a43;color:#fff;padding:12px 24px;display:flex;gap:24px;align-items:center}header a{color:#cfe3f7;text-decoration:none}
@@ -84,7 +85,7 @@ a{color:#1d4ed8}.empty{padding:30px;color:#888}.tag{font-size:11px;background:#e
 
 def page(title, body, demo):
     b = '<div class=banner>DEMO MODE: all numbers are simulated sample data, nothing is read from your network.</div>' if demo else ''
-    return '<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style><header><b>NOC</b><a href="/">Switches</a><span class=muted style="color:#9bb">read-only prototype</span></header><main>%s%s</main>' % (E(title), CSS, b, body)
+    return '<!doctype html><meta charset=utf-8><title>%s</title><style>%s</style><header><b>NOC</b><a href="/">Devices</a><span class=muted style="color:#9bb">read-only prototype</span></header><main>%s%s</main>' % (E(title), CSS, b, body)
 
 
 def pill(oper, admin):
@@ -156,13 +157,14 @@ class App:
     # ------------------------------------------------------------ pages
     def index(self):
         rows = ''
-        for r in self.s.q("SELECT * FROM switches ORDER BY name"):
+        order = {'firewall': 0, 'nexus': 1, 'switch': 2}
+        for r in sorted(self.s.q("SELECT * FROM switches ORDER BY name"), key=lambda r: order.get(r['kind'], 3)):
             ports = self.s.q("SELECT oper,admin FROM ports WHERE sw=?", r['name'])
             up = sum(1 for p in ports if p['oper'] == 1)
             st = '<span class="pill down">unreachable</span>' if r['last_err'] else '<span class="pill up">reachable</span>'
-            rows += '<tr><td><a href="/switch/%s">%s</a></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d / %d</td></tr>' % (
-                E(r['name']), E(r['name']), st, E(r['model'] or ''), E(r['ios'] or ''), uptime(r['uptime_s']), up, len(ports))
-        return page('Switches', '<h1>Switches</h1><div class=card><table><tr><th>Switch<th>Status<th>Model<th>IOS<th>Uptime<th>Ports up</tr>%s</table></div><p class=muted>Firewall (Sophos XG 3100) and Nexus core will appear here once added.</p>' % rows, self.demo)
+            rows += '<tr><td><a href="/switch/%s">%s</a></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d / %d</td></tr>' % (
+                E(r['name']), E(r['name']), KINDS.get(r['kind'], r['kind']), st, E(r['model'] or ''), E(r['ios'] or ''), uptime(r['uptime_s']), up, len(ports))
+        return page('Devices', '<h1>Devices</h1><div class=card><table><tr><th>Device<th>Type<th>Status<th>Model<th>IOS<th>Uptime<th>Ports up</tr>%s</table></div>' % rows, self.demo)
 
     def switch(self, sw):
         r = self.s.q("SELECT * FROM switches WHERE name=?", sw)
@@ -170,16 +172,21 @@ class App:
         r = r[0]
         ports = self.s.q("SELECT * FROM ports WHERE sw=? ORDER BY ifindex", sw)
         lat, lab, eps = self.latest(sw), self.labels(sw), self.endpoints(sw)
-        user = [p for p in ports if not p['name'].startswith(('Te', 'Po'))]
+        kind = r['kind'] or 'switch'
+        user = [p for p in ports if not p['name'].startswith(('Te', 'Po'))] if kind == 'switch' else ports
         cur_in = sum(lat[p['name']]['in_bps'] for p in user if p['name'] in lat)
         cur_out = sum(lat[p['name']]['out_bps'] for p in user if p['name'] in lat)
         up = sum(1 for p in ports if p['oper'] == 1)
-        tot = self.s.q("SELECT ts, sum(in_bps) in_bps, sum(out_bps) out_bps FROM samples WHERE sw=? AND ts>=? AND port NOT LIKE 'Te%%' AND port NOT LIKE 'Po%%' GROUP BY ts ORDER BY ts", sw, time.time() - self.window)
+        tot = self.s.q("SELECT ts, sum(in_bps) in_bps, sum(out_bps) out_bps FROM samples WHERE sw=? AND ts>=? AND (? <> 'switch' OR (port NOT LIKE 'Te%%' AND port NOT LIKE 'Po%%')) GROUP BY ts ORDER BY ts", sw, time.time() - self.window, kind)
         nm = sum(len(v) for v in eps.values())
-        k = '<div class=kpis><div class=kpi><b>%s</b><span>IOS version</span></div><div class=kpi><b>%s</b><span>uptime</span></div><div class=kpi><b>%d / %d</b><span>ports up</span></div><div class=kpi><b>%s</b><span>user traffic in</span></div><div class=kpi><b>%s</b><span>user traffic out</span></div><div class=kpi><b>%d</b><span>devices seen (MAC table)</span></div></div>' % (
-            E(r['ios'] or '?'), uptime(r['uptime_s']), up, len(ports), human(cur_in), human(cur_out), nm)
+        mt = {m['key']: m['value'] for m in self.s.q("SELECT key,value FROM metrics WHERE sw=? AND ts=(SELECT max(ts) FROM metrics WHERE sw=?)", sw, sw)}
+        k = '<div class=kpis><div class=kpi><b>%s</b><span>software version</span></div><div class=kpi><b>%s</b><span>uptime</span></div><div class=kpi><b>%d / %d</b><span>ports up</span></div><div class=kpi><b>%s</b><span>traffic in now</span></div><div class=kpi><b>%s</b><span>traffic out now</span></div>%s%s</div>' % (
+            E(r['ios'] or '?'), uptime(r['uptime_s']), up, len(ports), human(cur_in), human(cur_out),
+            '<div class=kpi><b>%d</b><span>devices seen (MAC table)</span></div>' % nm if kind != 'firewall' else '',
+
+            ''.join('<div class=kpi><b>%s</b><span>%s</span></div>' % (('%d' % v if k == 'live_users' else '%.0f%%' % v if k == 'cpu_pct' else '%.1f%%' % v), {'cpu_pct': 'CPU (1 min)', 'mem_pct': 'memory used', 'disk_pct': 'disk used', 'live_users': 'live users (captive portal)'}.get(k, k)) for k, v in sorted(mt.items())))
         body = '<h1>%s</h1><div class=muted>%s &middot; %s &middot; <a href="/report/%s">formatted report</a> &middot; <a href="/report/%s.csv">CSV</a></div>%s' % (E(sw), E(r['model'] or ''), E(r['host'] or ''), E(sw), E(sw), k)
-        body += '<div class=card><h2>Total user-port traffic, last 6 hours</h2><div class=legend><span><i style="background:#2563eb"></i>in (to switch)</span><span><i style="background:#16a34a"></i>out (from switch)</span></div>%s</div>' % chart(tot)
+        body += '<div class=card><h2>Total traffic, last 6 hours</h2><div class=legend><span><i style="background:#2563eb"></i>in (to switch)</span><span><i style="background:#16a34a"></i>out (from switch)</span></div>%s</div>' % chart(tot)
         trs = ''
         for p in ports:
             l = lat.get(p['name'])
@@ -308,7 +315,9 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else 'demo'
     port = 8765
     if mode == 'demo':
-        cfgs = [dict(name='SW-3850-ICU-01', host='10.0.0.11', mode='sample'), dict(name='SW-3850-LAB-02', host='10.0.0.12', mode='sample')]
+        cfgs = [dict(name='XG3100-FW', host='10.0.0.1', kind='firewall', mode='sample'),
+                dict(name='NEXUS-CORE-01', host='10.0.0.2', kind='nexus', mode='sample'),
+                dict(name='SW-3850-ICU-01', host='10.0.0.11', mode='sample'), dict(name='SW-3850-LAB-02', host='10.0.0.12', mode='sample')]
         db = ':memory:'
         interval = 5
     else:

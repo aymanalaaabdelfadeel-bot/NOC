@@ -1,7 +1,9 @@
 import sqlite3, threading, time
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS switches(name TEXT PRIMARY KEY, host TEXT, model TEXT, ios TEXT, descr TEXT,
+CREATE TABLE IF NOT EXISTS metrics(ts INT, sw TEXT, key TEXT, value REAL);
+CREATE INDEX IF NOT EXISTS ix_m ON metrics(sw,key,ts);
+CREATE TABLE IF NOT EXISTS switches(kind TEXT, name TEXT PRIMARY KEY, host TEXT, model TEXT, ios TEXT, descr TEXT,
   uptime_s INT, last_ok REAL, last_err TEXT, last_poll REAL);
 CREATE TABLE IF NOT EXISTS ports(sw TEXT, name TEXT, ifindex INT, speed_mbps INT, admin INT, oper INT, alias TEXT,
   neighbor TEXT, neighbor_info TEXT, PRIMARY KEY(sw,name));
@@ -31,8 +33,8 @@ class Store:
         """Store one poll. Bandwidth = counter delta / elapsed, with 64-bit wrap and reset handling."""
         with self.lock:
             d, s = self.db, data['system']
-            d.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?,?,?,?,?,NULL,?)",
-                      (sw, cfg.get('host', ''), s.get('model', ''), s.get('ios', ''), s.get('descr', ''),
+            d.execute("INSERT OR REPLACE INTO switches VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+                      (cfg.get('kind', 'switch'), sw, cfg.get('host', ''), s.get('model', ''), s.get('ios', ''), s.get('descr', ''),
                        s.get('uptime_s', 0), now, now))
             for ix, p in data['ifs'].items():
                 nb = data['nbr'].get(p['name'])
@@ -56,6 +58,8 @@ class Store:
                 d.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?)",
                           (int(now), sw, p['name'], ib, ob, util, p['in_err'] + p['out_err'], p['oper'],
                            str(p['in_oct']), str(p['out_oct'])))
+            for k, v in data.get('metrics', {}).items():
+                d.execute("INSERT INTO metrics VALUES(?,?,?,?)", (int(now), sw, k, v))
             d.execute("DELETE FROM endpoints WHERE sw=?", (sw,))
             host = data.get('hostnames', {})
             for mac, port, vl in data['macs']:
