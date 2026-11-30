@@ -1,0 +1,27 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile all modules
+        run: python -m compileall -q .
+      - name: Unit tests
+        run: |
+          python test_counters.py
+          python test_snmp_parse.py
+      - name: Web smoke test (demo mode serves every page)
+        run: |
+          python app.py demo > demo.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf localhost:8765/ > /dev/null && break; sleep 1; done
+          for p in / switch/XG3100-FW switch/NEXUS-CORE-01 switch/SW-3850-ICU-01 report/SW-3850-ICU-01 report/SW-3850-ICU-01.csv "switch/SW-3850-ICU-01/port/Gi1%2F0%2F7"; do
+            curl -sf -o /dev/null "localhost:8765/$p" || { echo "FAILED: $p"; cat demo.log; exit 1; }
+          done
+          en=$(curl -sf -H 'Cookie: lang=en' localhost:8765/)
+          ar=$(curl -sf localhost:8765/)
+          echo "$en" | grep -q 'Devices'
+          echo "$ar" | grep -q 'dir="rtl"'
