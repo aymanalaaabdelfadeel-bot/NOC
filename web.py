@@ -275,6 +275,15 @@ class App:
         return o.getvalue()
 
 
+def same_origin(headers):
+    """CSRF guard for state-changing requests: Origin (or Referer) must be present and match the Host header."""
+    src = headers.get('Origin') or headers.get('Referer') or ''
+    host = headers.get('Host', '')
+    if not src or src == 'null' or not host:
+        return False
+    return urllib.parse.urlparse(src).netloc.lower() == host.lower()
+
+
 def make_handler(app):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
@@ -316,6 +325,8 @@ def make_handler(app):
         def do_POST(self):
             self.pick_lang()
             if self.path != '/rename': return self.send('not found', code=404)
+            if not same_origin(self.headers):
+                return self.send('forbidden: cross-site or unknown origin', 'text/plain; charset=utf-8', 403)
             n = int(self.headers.get('Content-Length', 0))
             f = urllib.parse.parse_qs(self.rfile.read(n).decode())
             app.s.set_label(f['sw'][0], f['port'][0], f.get('label', [''])[0])

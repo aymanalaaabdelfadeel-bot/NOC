@@ -51,4 +51,39 @@ class Listen(unittest.TestCase):
             srv.server_close()
 
 
+class Csrf(unittest.TestCase):
+    def setUp(self):
+        import threading
+        from app import make_server
+        self.app, self.store = seeded_app()
+        self.srv = make_server('127.0.0.1', 0, self.app)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown(); self.srv.server_close()
+
+    def post(self, headers):
+        import http.client
+        c = http.client.HTTPConnection('127.0.0.1', self.port)
+        body = 'sw=SW&port=Gi1%2F0%2F1&label=HACKED'
+        c.request('POST', '/rename', body, dict({'Content-Type': 'application/x-www-form-urlencoded'}, **headers))
+        r = c.getresponse(); r.read(); return r.status
+
+    def labels(self):
+        return self.store.q('SELECT label FROM port_names')
+
+    def test_rejects_missing_and_foreign_origin(self):
+        self.assertEqual(self.post({}), 403)
+        self.assertEqual(self.post({'Origin': 'http://evil.example'}), 403)
+        self.assertEqual(self.post({'Origin': 'null'}), 403)
+        self.assertEqual(self.post({'Referer': 'http://evil.example/page'}), 403)
+        self.assertEqual(self.labels(), [])
+
+    def test_accepts_same_origin(self):
+        host = '127.0.0.1:%d' % self.port
+        self.assertEqual(self.post({'Origin': 'http://' + host}), 303)
+        self.assertEqual([r[0] for r in self.labels()], ['HACKED'])
+
+
 unittest.main() if __name__ == '__main__' else None
