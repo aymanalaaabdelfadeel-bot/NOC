@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS switches(name TEXT PRIMARY KEY, host TEXT, model TEXT
 CREATE TABLE IF NOT EXISTS ports(sw TEXT, name TEXT, ifindex INT, speed_mbps INT, admin INT, oper INT, alias TEXT,
   neighbor TEXT, neighbor_info TEXT, PRIMARY KEY(sw,name));
 CREATE TABLE IF NOT EXISTS samples(ts INT, sw TEXT, port TEXT, in_bps REAL, out_bps REAL, util REAL, errs INT,
-  oper INT, in_oct INT, out_oct INT);
+  oper INT, in_oct TEXT, out_oct TEXT);  -- TEXT: 64-bit counters exceed SQLite's signed INTEGER
 CREATE INDEX IF NOT EXISTS ix_s ON samples(sw,port,ts);
 CREATE TABLE IF NOT EXISTS endpoints(sw TEXT, port TEXT, mac TEXT, ip TEXT, host TEXT, vlan INT, seen REAL,
   PRIMARY KEY(sw,port,mac));
@@ -44,9 +44,10 @@ class Store:
                 ib = ob = 0.0
                 if prev and now > prev['ts']:
                     dt = now - prev['ts']
-                    di, do = p['in_oct'] - prev['in_oct'], p['out_oct'] - prev['out_oct']
-                    if di < 0: di += WRAP if di > -WRAP / 2 and prev['in_oct'] > 2 ** 32 else 0
-                    if do < 0: do += WRAP if do > -WRAP / 2 and prev['out_oct'] > 2 ** 32 else 0
+                    di, do = p['in_oct'] - int(prev['in_oct']), p['out_oct'] - int(prev['out_oct'])
+                    # negative delta: 64-bit wrap if the old value was near the top, otherwise a counter reset
+                    if di < 0: di += WRAP if int(prev['in_oct']) > WRAP * 0.9 else 0
+                    if do < 0: do += WRAP if int(prev['out_oct']) > WRAP * 0.9 else 0
                     ib, ob = max(di, 0) * 8 / dt, max(do, 0) * 8 / dt
                 elif prev:
                     continue
@@ -54,7 +55,7 @@ class Store:
                 util = (max(ib, ob) / cap * 100) if cap else 0
                 d.execute("INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?)",
                           (int(now), sw, p['name'], ib, ob, util, p['in_err'] + p['out_err'], p['oper'],
-                           p['in_oct'], p['out_oct']))
+                           str(p['in_oct']), str(p['out_oct'])))
             d.execute("DELETE FROM endpoints WHERE sw=?", (sw,))
             host = data.get('hostnames', {})
             for mac, port, vl in data['macs']:
